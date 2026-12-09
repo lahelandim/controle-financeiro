@@ -1,3 +1,4 @@
+- 🎯 **Metas**, 🔔 **notificações push** e **widget** de resumo
 <div align="center">
 
 # 💰 Controle Financeiro
