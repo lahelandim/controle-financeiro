@@ -85,6 +85,7 @@ async function loadAll() {
     if (cfgRes.error) throw cfgRes.error;
     if (cfgRes.data) state.cfg = { ...state.cfg, ...cfgRes.data, saldo_inicial: +cfgRes.data.saldo_inicial, limite_vermelho: +cfgRes.data.limite_vermelho, limite_amarelo: +cfgRes.data.limite_amarelo };
     else await sb.from("config").insert({});
+    await planos.load();
     setSync("ok");
   } catch (e) {
     console.error(e); setSync("off"); toast("Não consegui carregar: " + (e.message || e));
@@ -119,12 +120,12 @@ function resumo() {
   const serie = serieMes(y, m);
   const saldoHoje = serie[d - 1].saldo;
   const fim = serie[n - 1].saldo;
-  const mesIt = state.lanc.filter((l) => l.data.startsWith(`${y}-${pad(m)}`));
+  const mesIt = state.lanc.filter((l) => !l.cofre_id && l.data.startsWith(`${y}-${pad(m)}`));
   const ent = sum(mesIt, "entrada"), sai = sum(mesIt, "saida"), dia = sum(mesIt, "diaria");
   const eco = ent > 0 ? (ent - sai - dia) / ent : null;
   // proximos 7 dias
   const lim7 = addDays(hoje, 7);
-  const prox = state.lanc.filter((l) => l.data > hoje && l.data <= lim7);
+  const prox = state.lanc.filter((l) => !l.cofre_id && l.data > hoje && l.data <= lim7);
   const prox7s = prox.filter((l) => l.tipo !== "entrada"), prox7e = prox.filter((l) => l.tipo === "entrada");
   // menor saldo previsto daqui pra frente (no mes)
   let min = { v: Infinity, k: hoje };
@@ -167,6 +168,7 @@ function render() {
   if (state.tab === "contas") renderContas();
   if (state.tab === "config") renderConfig();
   if (state.tab === "julius") renderJulius();
+  if (state.tab === "planos") planos.render();
 }
 
 function chartSvg(serie, hojeD) {
@@ -213,7 +215,7 @@ function renderMes() {
   if (!state.mes) { const { y, m } = parse(todayISO()); state.mes = { y, m }; }
   const { y, m } = state.mes, serie = serieMes(y, m), hoje = todayISO();
   const hojeP = parse(hoje), ehMesAtual = hojeP.y === y && hojeP.m === m;
-  const it = state.lanc.filter((l) => l.data.startsWith(`${y}-${pad(m)}`));
+  const it = state.lanc.filter((l) => !l.cofre_id && l.data.startsWith(`${y}-${pad(m)}`));
   const ent = sum(it, "entrada"), sai = sum(it, "saida"), dia = sum(it, "diaria");
   const linhas = serie.filter((x) => state.todos || x.it.length || (ehMesAtual && x.d === hojeP.d));
   // categorias
@@ -272,17 +274,17 @@ function formLanc(l, inline) {
   if (inline) inline.innerHTML = html; else openModal(html);
   let tipo = l.tipo || "saida";
   $$("#seg button", alvo).forEach((b) => (b.onclick = () => { tipo = b.dataset.t; $$("#seg button", alvo).forEach((x) => x.classList.toggle("on", x === b)); }));
-  if (!inline) $("#fFechar").onclick = closeModal;
-  if (!novo) $("#fExcluir").onclick = async () => {
+  if (!inline) $("#fFechar", alvo).onclick = closeModal;
+  if (!novo) $("#fExcluir", alvo).onclick = async () => {
     if (!confirm("Excluir este lançamento?")) return;
     const { error } = await sb.from("lancamentos").delete().eq("id", l.id);
     if (error) return toast("Erro: " + error.message);
     state.lanc = state.lanc.filter((x) => x.id !== l.id); closeModal(); toast("Excluído"); render();
   };
-  $("#fSalvar").onclick = async () => {
-    const valor = parseFloat(String($("#fValor").value).replace(/\./g, "").replace(",", "."));
+  $("#fSalvar", alvo).onclick = async () => {
+    const valor = parseFloat(String($("#fValor", alvo).value).replace(/\./g, "").replace(",", "."));
     if (!(valor >= 0) || Number.isNaN(valor)) return toast("Informe um valor válido");
-    const rec = { tipo, valor, data: $("#fData").value, descricao: $("#fDesc").value.trim() || null, categoria: $("#fCat").value.trim() || null };
+    const rec = { tipo, valor, data: $("#fData", alvo).value, descricao: $("#fDesc", alvo).value.trim() || null, categoria: $("#fCat", alvo).value.trim() || null };
     if (!rec.data) return toast("Informe a data");
     setSync("busy");
     const q = novo ? sb.from("lancamentos").insert({ ...rec, origem: "app" }).select().single()
@@ -460,7 +462,7 @@ function renderJulius() {
   $("#novaMeta").onclick = () => formMeta({});
   $$("#tab-julius .meta").forEach((el) => (el.onclick = () => formMeta(state.metas.find((m) => m.id === el.dataset.id))));
 }
-function formMeta(m) {
+function formMeta(m, aoSalvar) {
   const novo = !m.id;
   openModal(`<h2>${novo ? "Nova meta" : "Editar meta"}</h2>
     <label>Nome <input id="mNome" value="${esc(m.nome || "")}" placeholder="ex.: Reserva de emergência"></label>
@@ -484,7 +486,7 @@ function formMeta(m) {
     const { data, error } = await q;
     if (error) return toast("Erro: " + error.message);
     state.metas = state.metas.filter((x) => x.id !== data.id).concat(data);
-    closeModal(); toast("Salvo ✓"); render();
+    closeModal(); toast("Salvo ✓"); if (aoSalvar) await aoSalvar(data); render();
   };
 }
 
@@ -549,10 +551,13 @@ function configJulius() {
   };
 }
 
+/* ---------- planos ---------- */
+const planos = window.criarPlanos({ sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, chartSvg, saldoAte, faixa, formMeta, render });
+
 /* ---------- navegacao ---------- */
-const TITULOS = { hoje: "Hoje", mes: "Mês", lancar: "Novo lançamento", contas: "Contas e cartões", config: "Mais", julius: "Julius" };
+const TITULOS = { hoje: "Hoje", mes: "Mês", lancar: "Novo lançamento", contas: "Contas e cartões", config: "Mais", julius: "Julius", planos: "Planos" };
 function showTab() {
-  ["hoje", "mes", "lancar", "contas", "config", "julius"].forEach((t) => $("#tab-" + t).classList.toggle("hidden", t !== state.tab));
+  ["hoje", "mes", "lancar", "contas", "config", "julius", "planos"].forEach((t) => $("#tab-" + t).classList.toggle("hidden", t !== state.tab));
   $$("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.tab));
   $("#hdrTitle").textContent = TITULOS[state.tab];
   window.scrollTo(0, 0); render();
