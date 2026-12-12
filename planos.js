@@ -1,9 +1,9 @@
 /* Aba Planos: previsão, sonhos, metas e cofres. */
 window.criarPlanos = (ctx) => {
 "use strict";
-const { sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, chartSvg, saldoAte, faixa, formMeta, render } = ctx;
+const { sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render } = ctx;
 
-Object.assign(state, { sonhos: [], cofres: [], previsao: [], planosOk: null, plSec: "previsao" });
+Object.assign(state, { sonhos: [], cofres: [], previsao: [], planosOk: null, plSec: "previsao", plMes: 0, plTodos: true });
 
 const lerNum = (s) => parseFloat(String(s).replace(/\./g, "").replace(",", "."));
 const numTxt = (v) => (v == null ? "" : String(v).replace(".", ","));
@@ -85,34 +85,99 @@ function calcPrevisao(n = 12) {
   return meses;
 }
 
-function htmlPrevisao() {
-  const ms = calcPrevisao(), fim = ms[ms.length - 1], menor = ms.reduce((a, b) => (b.saldo < a.saldo ? b : a));
-  return `
-    <div class="grid2">
-      <div class="stat"><div class="l">Saldo em ${mesCurto(fim.y, fim.m)}</div><div class="v ${fim.saldo < 0 ? "neg" : "pos"}">${brl(fim.saldo)}</div></div>
-      <div class="stat"><div class="l">Menor fim de mês (${mesCurto(menor.y, menor.m)})</div><div class="v ${menor.saldo < 0 ? "neg" : ""}">${brl(menor.saldo)}</div></div>
-    </div>
-    <div class="card"><h2>Próximos 12 meses</h2>${chartSvg(ms, 0)}
-      <table><thead><tr><th>Mês</th><th>Entra</th><th>Sai</th><th>Saldo</th></tr></thead><tbody>
-      ${ms.map((x, i) => `<tr class="click" data-mes="${i}"><td>${mesCurto(x.y, x.m)}</td><td class="pos">${x.ent ? brl(x.ent) : ""}</td><td class="neg">${x.sai ? brl(x.sai) : ""}</td><td class="s ${faixa(x.saldo)}">${brl(x.saldo)}</td></tr>`).join("")}
-      </tbody></table>
-    </div>
-    <div class="card"><div class="monthbar"><h2>E se... (simulação)</h2><button class="link" data-acao="novaPrev">+ item</button></div>
-      <p class="muted small">Não cria lançamentos. Desmarque um item para ver a previsão sem ele.</p>
-      ${state.previsao.map((p) => `<div class="row"><input type="checkbox" data-prev="${p.id}" ${p.ativo ? "checked" : ""} style="width:auto" aria-label="Incluir ${esc(p.nome)}">
-        <div class="main" data-editprev="${p.id}" style="cursor:pointer;flex:1"><div>${esc(p.nome)}</div><div class="d">desde ${p.inicio.split("-").reverse().join("/")} · ${p.meses === 1 ? "uma vez" : p.meses ? p.meses + " meses" : "todo mês"}</div></div>
-        <div class="val ${p.tipo === "entrada" ? "pos" : "neg"}">${brl(p.valor)}</div></div>`).join("") || '<p class="muted">Ex.: salário PJ, imposto, contadora, gasto do dia a dia.</p>'}
-      <label style="margin-top:10px"><span><input type="checkbox" id="pFixas" ${pref.fixas ? "checked" : ""} style="width:auto"> Contar contas fixas ainda não lançadas</span></label>
-    </div>`;
+const nomeMes = (x) => `${MESES[x.m - 1][0].toUpperCase()}${MESES[x.m - 1].slice(1)} ${x.y}`;
+const limpo = (nome) => String(nome).replace(/^\dº\s*/, "").replace(/\s*\(estimativa\)/i, "");
+
+/* meses da previsão com quanto tinha no começo e quanto sobrou ou faltou */
+function linhasPrevisao() {
+  const ms = calcPrevisao(), p = parse(todayISO());
+  let antes = saldoAte(addDays(iso(p.y, p.m, 1), -1));
+  return ms.map((x) => { const l = { ...x, comecou: antes, sobra: x.saldo - antes }; antes = x.saldo; return l; });
 }
 
-function abrirMesPrev(i) {
-  const x = calcPrevisao()[i];
-  openModal(`<h2>${MESES[x.m - 1]} ${x.y}</h2>
-    <p class="muted small">Lançamentos já feitos: ${x.reais.length}. Somado só na previsão:</p>
-    ${x.extras.map((e) => `<div class="row"><div class="main"><div>${esc(e.nome)}</div><div class="d">dia ${parse(e.data).d} · ${e.origem}</div></div><div class="val ${e.tipo === "entrada" ? "pos" : "neg"}">${brl(e.valor)}</div></div>`).join("") || '<p class="muted">Nada além do que já está lançado.</p>'}
-    <div class="actions"><button id="pFechar">Fechar</button></div>`);
-  $("#pFechar").onclick = closeModal;
+/* número sem "R$", para caber na tabela */
+const n2 = (v) => Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/* linhas do mês escolhido: o que já está lançado + o que é previsão, com saldo correndo */
+function linhasDoMes(x) {
+  const pre = prefixo(x.y, x.m);
+  const itens = state.lanc.filter((l) => l.data.startsWith(pre))
+    .map((l) => ({ data: l.data, tipo: l.tipo, valor: Number(l.valor), nome: l.descricao || catOf(l), previsto: false }))
+    .concat(x.extras.map((e) => ({ data: e.data, tipo: e.tipo, valor: e.valor, nome: limpo(e.nome), previsto: true })))
+    .sort((a, b) => a.data.localeCompare(b.data) || (a.tipo === "entrada" ? -1 : 1) - (b.tipo === "entrada" ? -1 : 1));
+  let saldo = x.comecou;
+  const linhas = [];
+  for (let d = 1; d <= dim(x.y, x.m); d++) {
+    const doDia = itens.filter((i) => parse(i.data).d === d);
+    if (!doDia.length) { if (state.plTodos) linhas.push({ d, saldo, vazio: true }); continue; }
+    doDia.forEach((i) => { saldo += net(i); linhas.push({ ...i, d, saldo }); });
+  }
+  return linhas;
+}
+
+const SEM = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+const corSaldo = (v) => (v < 0 ? "neg" : v < state.cfg.limite_vermelho ? "neg" : v <= state.cfg.limite_amarelo ? "warn" : "pos");
+
+function htmlTabelaMes(x) {
+  const linhas = linhasDoMes(x);
+  let ultimo = 0;
+  return `<div class="tabwrap"><table class="pl"><thead><tr><th>Dia</th><th>Descrição</th><th class="r">Valor</th><th class="r">Saldo</th></tr></thead><tbody>
+    ${linhas.map((l) => { const novo = l.d !== ultimo; ultimo = l.d;
+      const sem = SEM[new Date(x.y, x.m - 1, l.d).getDay()];
+      const dia = novo ? `<b>${pad(l.d)}</b><small>${sem}</small>` : "";
+      if (l.vazio) return `<tr class="vazio ${novo ? "nd" : ""}"><td class="dia">${dia}</td><td class="muted">—</td><td></td><td class="r ${corSaldo(l.saldo)}">${n2(l.saldo)}</td></tr>`;
+      const ent = l.tipo === "entrada";
+      return `<tr class="${novo ? "nd" : ""}"><td class="dia">${dia}</td>
+        <td class="ds">${esc(l.nome)}${l.previsto ? '<span class="tag">previsto</span>' : ""}</td>
+        <td class="r ${ent ? "pos" : "neg"}">${ent ? "+" : "−"} ${n2(l.valor)}</td>
+        <td class="r sd ${corSaldo(l.saldo)}">${n2(l.saldo)}</td></tr>`; }).join("") || '<tr><td colspan="4" class="muted">Nada neste mês.</td></tr>'}
+  </tbody></table></div>`;
+}
+
+function htmlPlanosLista() {
+  const linha = (p) => { const ini = parse(p.inicio); const ent = p.tipo === "entrada"; return `<div class="pli ${p.ativo ? "" : "off"}">
+      <input type="checkbox" data-prev="${p.id}" ${p.ativo ? "checked" : ""} aria-label="Contar ${esc(p.nome)}">
+      <div class="main" data-editprev="${p.id}"><div class="t">${esc(limpo(p.nome))}</div>
+        <div class="d">${p.meses === 1 ? "uma vez" : p.meses ? p.meses + "x" : "todo mês"} · desde ${mesCurto(ini.y, ini.m)}</div></div>
+      <div class="v ${ent ? "pos" : "neg"}">${ent ? "+" : "−"} ${n2(p.valor)}</div></div>`; };
+  const ord = [...state.previsao].sort((a, b) => a.inicio.localeCompare(b.inicio));
+  const ent = ord.filter((p) => p.tipo === "entrada"), sai = ord.filter((p) => p.tipo !== "entrada");
+  return `<div class="card"><div class="monthbar"><h2>Meus planos</h2><button class="link" data-acao="novaPrev">+ novo</button></div>
+    <p class="muted small">Desmarque para tirar da conta. Toque para editar.</p>
+    ${ent.length ? `<div class="grupo">Entradas</div>${ent.map(linha).join("")}` : ""}
+    ${sai.length ? `<div class="grupo">Saídas</div>${sai.map(linha).join("")}` : ""}
+    ${ord.length ? "" : '<p class="muted">Nenhum plano ainda.</p>'}
+    <label class="chk"><input type="checkbox" id="pFixas" ${pref.fixas ? "checked" : ""}> Contar também as contas fixas</label></div>`;
+}
+
+function htmlPrevisao() {
+  const ms = linhasPrevisao();
+  const i = Math.min(Math.max(state.plMes || 0, 0), ms.length - 1), x = ms[i];
+  const falta = ms.find((m) => m.saldo < 0);
+  const maior = Math.max(...ms.map((m) => Math.abs(m.saldo)), 1);
+  return `${falta ? `<div class="alert"><b>Atenção:</b> pelo plano, o saldo fica negativo em ${nomeMes(falta)}.</div>` : ""}
+    <div class="mesnav"><button data-mes="${i - 1}" ${i === 0 ? "disabled" : ""} aria-label="Mês anterior">‹</button>
+      <div class="meses">${ms.map((m, k) => `<button type="button" data-mes="${k}" class="${k === i ? "on" : ""} ${m.saldo < 0 ? "falta" : ""}">${mesCurto(m.y, m.m)}</button>`).join("")}</div>
+      <button data-mes="${i + 1}" ${i === ms.length - 1 ? "disabled" : ""} aria-label="Próximo mês">›</button></div>
+    <div class="card planilha">
+      <div class="mtit">${nomeMes(x)}</div>
+      <div class="kpis">
+        <div><span>Começa com</span><b class="${corSaldo(x.comecou)}">${brl(x.comecou)}</b></div>
+        <div><span>Entra</span><b class="pos">${brl(x.ent)}</b></div>
+        <div><span>Sai</span><b class="neg">${brl(x.sai)}</b></div>
+        <div class="fim"><span>Termina com</span><b class="${corSaldo(x.saldo)}">${brl(x.saldo)}</b></div>
+      </div>
+      <div class="monthbar sub"><span class="muted small">Dia a dia</span><button class="link small" data-acao="dias">${state.plTodos ? "só dias com movimento" : "mostrar todos os dias"}</button></div>
+      ${htmlTabelaMes(x)}
+    </div>
+    <div class="card planilha"><h2>Visão do ano</h2>
+      <div class="tabwrap"><table class="pl ano"><thead><tr><th>Mês</th><th class="r">Sobra no mês</th><th class="r">Saldo no fim</th></tr></thead><tbody>
+      ${ms.map((m, k) => `<tr class="click ${k === i ? "sel" : ""}" data-mes="${k}"><td><b>${mesCurto(m.y, m.m)}</b></td>
+        <td class="r ${m.sobra < 0 ? "neg" : "pos"}">${m.sobra < 0 ? "−" : "+"} ${n2(Math.abs(m.sobra))}</td>
+        <td class="r"><div class="sbar"><i class="${m.saldo < 0 ? "n" : ""}" style="width:${Math.max((Math.abs(m.saldo) / maior) * 100, 3).toFixed(0)}%"></i><b class="${corSaldo(m.saldo)}">${n2(m.saldo)}</b></div></td></tr>`).join("")}
+      </tbody></table></div>
+      <p class="muted small" style="margin:8px 4px 0">Toque num mês para abrir o dia a dia.</p></div>
+    ${htmlPlanosLista()}`;
 }
 
 /* formulário genérico: salva em uma tabela da aba */
@@ -265,8 +330,8 @@ function renderTela() {
   const em = (attr, fn) => $$(`[data-${attr}]`, box).forEach((el) => (el.onclick = () => fn(el.dataset[attr])));
   const achar = (lista, id) => state[lista].find((x) => x.id === id);
   em("sec", (k) => { state.plSec = k; renderTela(); });
-  em("mes", (i) => abrirMesPrev(+i));
-  em("acao", (a) => ({ novaPrev: () => formPrev({}), novoSonho: () => formSonho({}), novaMeta: () => formMeta({}), novoCofre: () => formCofre({}) })[a]());
+  em("mes", (i) => { state.plMes = +i; renderTela(); if (+i >= 0) { const c = $(".card.planilha", box); if (c && c.getBoundingClientRect().top < 0) c.scrollIntoView({ block: "start" }); } });
+  em("acao", (a) => ({ dias: () => { state.plTodos = !state.plTodos; renderTela(); }, novaPrev: () => formPrev({}), novoSonho: () => formSonho({}), novaMeta: () => formMeta({}), novoCofre: () => formCofre({}) })[a]());
   em("editprev", (id) => formPrev(achar("previsao", id)));
   em("sonho", (id) => formSonho(achar("sonhos", id)));
   em("virar", (id) => virarMeta(achar("sonhos", id)));
@@ -280,6 +345,7 @@ function renderTela() {
     if (error) return toast("Erro: " + error.message);
     state.previsao = state.previsao.map((x) => (x.id === data.id ? data : x)); renderTela();
   }));
+  const chip = $(".meses button.on", box); if (chip) chip.parentElement.scrollLeft = chip.offsetLeft - chip.parentElement.clientWidth / 2 + chip.clientWidth / 2;
   if ($("#pFixas")) $("#pFixas").onchange = (e) => { pref.fixas = e.target.checked; renderTela(); };
 }
 

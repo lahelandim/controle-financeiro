@@ -552,7 +552,7 @@ function configJulius() {
 }
 
 /* ---------- planos ---------- */
-const planos = window.criarPlanos({ sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, chartSvg, saldoAte, faixa, formMeta, render });
+const planos = window.criarPlanos({ sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render });
 
 /* ---------- navegacao ---------- */
 const TITULOS = { hoje: "Hoje", mes: "Mês", lancar: "Novo lançamento", contas: "Contas e cartões", config: "Mais", julius: "Julius", planos: "Planos" };
