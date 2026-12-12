@@ -3,7 +3,7 @@ window.criarPlanos = (ctx) => {
 "use strict";
 const { sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render } = ctx;
 
-Object.assign(state, { sonhos: [], cofres: [], previsao: [], planosOk: null, plSec: "previsao", plMes: 0, plTodos: true });
+Object.assign(state, { sonhos: [], cofres: [], previsao: [], planosOk: null, plSec: "previsao", plMes: 0, plVista: "cal" });
 
 const lerNum = (s) => parseFloat(String(s).replace(/\./g, "").replace(",", "."));
 const numTxt = (v) => (v == null ? "" : String(v).replace(".", ","));
@@ -28,10 +28,23 @@ async function load() {
   await sincronizarMetas();
 }
 
-/* saldo do cofre: o que já tinha + guardado - retirado, até a data */
-function saldoCofre(c, ate = todayISO()) {
-  return state.lanc.filter((l) => l.cofre_id === c.id && l.data <= ate).reduce((t, l) => t - net(l), Number(c.saldo_inicial));
+/* rendimento: % do CDI, juros por dia útil (aprox. 252 por ano) */
+const cdiAnual = () => Number(state.cfg.cdi_anual ?? 13.65) || 0;
+const dias = (de, ate) => Math.max(0, Math.round((Date.UTC(...ate.split("-").map((v, i) => (i === 1 ? v - 1 : +v))) - Date.UTC(...de.split("-").map((v, i) => (i === 1 ? v - 1 : +v)))) / 864e5));
+function fator(de, ate, pct) {
+  if (!pct || ate <= de) return 1;
+  const d = Math.pow(1 + cdiAnual() / 100, 1 / 252) - 1;
+  return Math.pow(1 + d * (pct / 100), (dias(de, ate) * 252) / 365);
 }
+/* saldo do cofre na data: o que já tinha + guardado - retirado, com rendimento (bruto, antes do IR) */
+function saldoCofre(c, ate = todayISO(), rende = true) {
+  const pct = rende ? Number(c.rende_cdi) || 0 : 0;
+  const ini = String(c.created_at || todayISO()).slice(0, 10);
+  let t = Number(c.saldo_inicial) * fator(ini, ate, pct);
+  for (const l of state.lanc) if (l.cofre_id === c.id && l.data <= ate) t += -net(l) * fator(l.data, ate, pct);
+  return t;
+}
+const movFuturos = (c) => state.lanc.filter((l) => l.cofre_id === c.id && l.data > todayISO()).reduce((t, l) => t - net(l), 0);
 const cofresDaMeta = (id) => state.cofres.filter((c) => c.ativo && c.meta_id === id);
 function guardadoMeta(m) {
   const cs = cofresDaMeta(m.id);
@@ -52,35 +65,42 @@ async function sincronizarMetas() {
 function calcPrevisao(n = 12) {
   const hoje = todayISO(), h = parse(hoje);
   let acum = 0;
-  const meses = [];
+  const meses = [], projCofre = [];
   for (let i = 0; i < n; i++) {
     const { y, m } = somaMes(h.y, h.m, i), pre = prefixo(y, m), ultimo = iso(y, m, dim(y, m));
-    const reais = state.lanc.filter((l) => l.data.startsWith(pre) && !l.cofre_id);
+    const doMes = state.lanc.filter((l) => l.data.startsWith(pre));
+    const reais = doMes.filter((l) => !l.cofre_id), reaisCofre = doMes.filter((l) => l.cofre_id);
     /* não soma de novo o que já foi lançado: mesmo tipo e mesmo valor ou nome */
     const usados = new Set();
-    const jaLancado = (tipo, valor, nome, fixaId) => {
-      const achou = reais.find((l) => !usados.has(l.id) && (
-        (fixaId && l.conta_fixa_id === fixaId) ||
-        ((l.tipo === "entrada") === (tipo === "entrada") && (Math.abs(Number(l.valor) - valor) < 0.01 || norm(l.descricao) === norm(nome)))));
-      if (achou) usados.add(achou.id);
-      return !!achou;
-    };
+    const marca = (l) => { if (l) usados.add(l.id); return !!l; };
+    const jaLancado = (tipo, valor, nome, fixaId) => marca(reais.find((l) => !usados.has(l.id) && (
+      (fixaId && l.conta_fixa_id === fixaId) ||
+      ((l.tipo === "entrada") === (tipo === "entrada") && (Math.abs(Number(l.valor) - valor) < 0.01 || norm(l.descricao) === norm(nome))))));
+    const jaGuardado = (p) => marca(reaisCofre.find((l) => !usados.has(l.id) && l.cofre_id === p.cofre_id && l.tipo === p.tipo));
     const extras = [];
     if (pref.fixas) for (const f of state.fixas.filter((f) => f.ativa)) {
       const data = iso(y, m, Math.min(f.dia, dim(y, m)));
-      if (!jaLancado("saida", Number(f.valor), f.nome, f.id) && data > hoje) extras.push({ data, tipo: "saida", valor: Number(f.valor), nome: f.nome, origem: "conta fixa" });
+      if (!jaLancado("saida", Number(f.valor), f.nome, f.id) && data > hoje) extras.push({ data, tipo: "saida", valor: Number(f.valor), nome: f.nome, origem: "conta fixa", fixaId: f.id });
     }
     for (const p of state.previsao.filter((p) => p.ativo)) {
       const ini = parse(p.inicio), k = (y - ini.y) * 12 + (m - ini.m);
       if (k < 0 || (p.meses && k >= p.meses)) continue;
       const data = iso(y, m, Math.min(ini.d, dim(y, m)));
-      if (!jaLancado(p.tipo, Number(p.valor), p.nome) && data >= hoje) extras.push({ data, tipo: p.tipo, valor: Number(p.valor), nome: p.nome, origem: "simulação" });
+      if (data < hoje) continue;
+      const cofre = p.cofre_id && state.cofres.find((c) => c.id === p.cofre_id);
+      if (cofre ? jaGuardado(p) : jaLancado(p.tipo, Number(p.valor), p.nome)) continue;
+      const e = { data, tipo: p.tipo, valor: Number(p.valor), nome: p.nome, origem: "simulação", cofre: cofre || null };
+      extras.push(e); if (cofre) projCofre.push(e);
     }
     extras.sort((a, b) => (a.data < b.data ? -1 : 1));
     acum += extras.reduce((t, x) => t + net(x), 0);
-    const ent = soma(reais.filter((l) => l.tipo === "entrada")) + soma(extras.filter((x) => x.tipo === "entrada"));
-    const sai = soma(reais.filter((l) => l.tipo !== "entrada")) + soma(extras.filter((x) => x.tipo !== "entrada"));
-    meses.push({ y, m, ent, sai, extras, reais, saldo: saldoAte(ultimo) + acum });
+    const semCofre = extras.filter((x) => !x.cofre);
+    const ent = soma(reais.filter((l) => l.tipo === "entrada")) + soma(semCofre.filter((x) => x.tipo === "entrada"));
+    const sai = soma(reais.filter((l) => l.tipo !== "entrada")) + soma(semCofre.filter((x) => x.tipo !== "entrada"));
+    const guardado = reaisCofre.reduce((t, l) => t - net(l), 0) + extras.filter((x) => x.cofre).reduce((t, x) => t - net(x), 0);
+    const cofre = state.cofres.filter((c) => c.ativo).reduce((t, c) => t + saldoCofre(c, ultimo), 0)
+      + projCofre.reduce((t, e) => t - net(e) * fator(e.data, ultimo, Number(e.cofre.rende_cdi) || 0), 0);
+    meses.push({ y, m, ent, sai, guardado, cofre, extras, reais: doMes, saldo: saldoAte(ultimo) + acum });
   }
   return meses;
 }
@@ -98,54 +118,91 @@ function linhasPrevisao() {
 /* número sem "R$", para caber na tabela */
 const n2 = (v) => Number(v).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-/* linhas do mês escolhido: o que já está lançado + o que é previsão, com saldo correndo */
-function linhasDoMes(x) {
-  const pre = prefixo(x.y, x.m);
-  const itens = state.lanc.filter((l) => l.data.startsWith(pre))
-    .map((l) => ({ data: l.data, tipo: l.tipo, valor: Number(l.valor), nome: l.descricao || catOf(l), previsto: false }))
-    .concat(x.extras.map((e) => ({ data: e.data, tipo: e.tipo, valor: e.valor, nome: limpo(e.nome), previsto: true })))
+const SEM = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+const corSaldo = (v) => (v < state.cfg.limite_vermelho ? "neg" : v <= state.cfg.limite_amarelo ? "warn" : "pos");
+
+/* itens do mês (lançados + previsão) em ordem, com o saldo depois de cada um */
+function itensDoMes(x) {
+  const itens = x.reais.map((l) => ({ data: l.data, tipo: l.tipo, valor: Number(l.valor), nome: l.descricao || catOf(l), previsto: false, cofre: !!l.cofre_id }))
+    .concat(x.extras.map((e) => ({ data: e.data, tipo: e.tipo, valor: e.valor, nome: limpo(e.nome), previsto: true, cofre: !!e.cofre, fixaId: e.fixaId })))
     .sort((a, b) => a.data.localeCompare(b.data) || (a.tipo === "entrada" ? -1 : 1) - (b.tipo === "entrada" ? -1 : 1));
   let saldo = x.comecou;
-  const linhas = [];
+  itens.forEach((i) => { saldo += net(i); i.saldo = saldo; i.d = parse(i.data).d; });
+  return itens;
+}
+function resumoDias(x) {
+  const itens = itensDoMes(x), out = [];
+  let saldo = x.comecou;
   for (let d = 1; d <= dim(x.y, x.m); d++) {
-    const doDia = itens.filter((i) => parse(i.data).d === d);
-    if (!doDia.length) { if (state.plTodos) linhas.push({ d, saldo, vazio: true }); continue; }
-    doDia.forEach((i) => { saldo += net(i); linhas.push({ ...i, d, saldo }); });
+    const it = itens.filter((i) => i.d === d), ini = saldo;
+    if (it.length) saldo = it[it.length - 1].saldo;
+    out.push({ d, it, ini, saldo,
+      ent: it.filter((i) => !i.cofre && i.tipo === "entrada").reduce((t, i) => t + i.valor, 0),
+      sai: it.filter((i) => !i.cofre && i.tipo !== "entrada").reduce((t, i) => t + i.valor, 0),
+      guard: it.filter((i) => i.cofre).reduce((t, i) => t - net(i), 0) });
   }
-  return linhas;
+  return out;
+}
+const curto = (v) => { v = Math.abs(v); if (v >= 1000) { const k = v / 1000; return (k >= 10 ? Math.round(k) : Math.round(k * 10) / 10).toLocaleString("pt-BR") + "k"; } return Math.round(v).toLocaleString("pt-BR"); };
+
+function htmlCalendario(x) {
+  const ds = resumoDias(x), hoje = todayISO(), vazio = new Date(x.y, x.m - 1, 1).getDay();
+  return `<div class="cal">${["D", "S", "T", "Q", "Q", "S", "S"].map((d) => `<div class="cw">${d}</div>`).join("")}
+    ${'<div class="cv"></div>'.repeat(vazio)}
+    ${ds.map((d) => { const k = iso(x.y, x.m, d.d), prev = d.it.some((i) => i.previsto);
+      return `<button type="button" class="cd ${d.it.length ? "tem" : ""} ${k === hoje ? "hoje" : ""} ${k < hoje ? "passado" : ""} ${prev ? "prev" : ""} b-${corSaldo(d.saldo)}" data-dia="${d.d}">
+        <span class="n">${d.d}</span>
+        ${d.ent ? `<span class="e">+${curto(d.ent)}</span>` : ""}${d.sai ? `<span class="s">−${curto(d.sai)}</span>` : ""}${d.guard ? `<span class="g">🔒${curto(d.guard)}</span>` : ""}
+      </button>`; }).join("")}</div>
+    <div class="calleg"><span><i class="e"></i>entrou</span><span><i class="s"></i>saiu</span><span>🔒 cofre</span><span><i class="p"></i>tem previsão</span></div>`;
 }
 
-const SEM = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
-const corSaldo = (v) => (v < 0 ? "neg" : v < state.cfg.limite_vermelho ? "neg" : v <= state.cfg.limite_amarelo ? "warn" : "pos");
-
 function htmlTabelaMes(x) {
-  const linhas = linhasDoMes(x);
-  let ultimo = 0;
+  const ds = resumoDias(x).filter((d) => d.it.length);
   return `<div class="tabwrap"><table class="pl"><thead><tr><th>Dia</th><th>Descrição</th><th class="r">Valor</th><th class="r">Saldo</th></tr></thead><tbody>
-    ${linhas.map((l) => { const novo = l.d !== ultimo; ultimo = l.d;
-      const sem = SEM[new Date(x.y, x.m - 1, l.d).getDay()];
-      const dia = novo ? `<b>${pad(l.d)}</b><small>${sem}</small>` : "";
-      if (l.vazio) return `<tr class="vazio ${novo ? "nd" : ""}"><td class="dia">${dia}</td><td class="muted">—</td><td></td><td class="r ${corSaldo(l.saldo)}">${n2(l.saldo)}</td></tr>`;
-      const ent = l.tipo === "entrada";
-      return `<tr class="${novo ? "nd" : ""}"><td class="dia">${dia}</td>
+    ${ds.map((d) => d.it.map((l, j) => `<tr class="${j === 0 ? "nd" : ""}"><td class="dia">${j === 0 ? `<b>${pad(d.d)}</b><small>${SEM[new Date(x.y, x.m - 1, d.d).getDay()]}</small>` : ""}</td>
         <td class="ds">${esc(l.nome)}${l.previsto ? '<span class="tag">previsto</span>' : ""}</td>
-        <td class="r ${ent ? "pos" : "neg"}">${ent ? "+" : "−"} ${n2(l.valor)}</td>
-        <td class="r sd ${corSaldo(l.saldo)}">${n2(l.saldo)}</td></tr>`; }).join("") || '<tr><td colspan="4" class="muted">Nada neste mês.</td></tr>'}
+        <td class="r ${l.cofre ? "cof" : l.tipo === "entrada" ? "pos" : "neg"}">${l.cofre ? (l.tipo === "entrada" ? "↩ " : "🔒 ") : l.tipo === "entrada" ? "+ " : "− "}${n2(l.valor)}</td>
+        <td class="r sd ${corSaldo(l.saldo)}">${n2(l.saldo)}</td></tr>`).join("")).join("") || '<tr><td colspan="4" class="muted">Nada neste mês.</td></tr>'}
   </tbody></table></div>`;
 }
 
+function abrirDia(x, n) {
+  const d = resumoDias(x)[n - 1], sem = new Date(x.y, x.m - 1, n).toLocaleDateString("pt-BR", { weekday: "long" });
+  const bloco = (titulo, lista, sinal, cls) => (lista.length ? `<div class="grupo">${titulo} <b class="${cls}">${sinal} ${brl(lista.reduce((t, i) => t + i.valor, 0))}</b></div>
+    ${lista.map((i) => `<div class="row"><div class="main"><div>${esc(i.nome)}${i.previsto ? '<span class="tag">previsto</span>' : ""}</div>${i.fixaId ? `<button class="link small" data-pago="${i.fixaId}" data-valor="${i.valor}" data-nome="${esc(i.nome)}">já paguei</button>` : ""}</div><div class="val ${cls}">${brl(i.valor)}</div></div>`).join("")}` : "");
+  const ent = d.it.filter((i) => !i.cofre && i.tipo === "entrada"), sai = d.it.filter((i) => !i.cofre && i.tipo !== "entrada");
+  const gua = d.it.filter((i) => i.cofre && i.tipo !== "entrada"), ret = d.it.filter((i) => i.cofre && i.tipo === "entrada");
+  openModal(`<h2>${n} de ${MESES[x.m - 1]} · ${sem}</h2>
+    <div class="row"><span class="muted">Começa o dia com</span><span class="val">${brl(d.ini)}</span></div>
+    ${bloco("Entrou", ent, "+", "pos")}${bloco("Saiu", sai, "−", "neg")}${bloco("Guardou no cofre", gua, "🔒", "cof")}${bloco("Tirou do cofre", ret, "↩", "cof")}
+    ${d.it.length ? "" : '<p class="muted">Nada neste dia.</p>'}
+    <div class="total"><span>Termina o dia com</span><span class="${corSaldo(d.saldo)}">${brl(d.saldo)}</span></div>
+    <div class="actions"><button id="dFechar">Fechar</button></div>`);
+  $("#dFechar").onclick = closeModal;
+  $$("#sheet [data-pago]").forEach((b) => (b.onclick = async () => {
+    const data = iso(x.y, x.m, n) < todayISO() ? iso(x.y, x.m, n) : todayISO();
+    if (!confirm(`Lançar "${b.dataset.nome}" (${brl(+b.dataset.valor)}) como pago em ${fmtData(data)}?`)) return;
+    const { data: novo, error } = await sb.from("lancamentos").insert({ tipo: "saida", valor: +b.dataset.valor, data, descricao: b.dataset.nome, conta_fixa_id: b.dataset.pago, origem: "app" }).select().single();
+    if (error) return toast("Erro: " + error.message);
+    state.lanc = state.lanc.concat(novo).sort((a, c) => (a.data < c.data ? -1 : a.data > c.data ? 1 : 0));
+    closeModal(); toast("Lançado como pago ✓"); render();
+  }));
+}
+const fmtData = (k) => k.split("-").reverse().join("/");
+
 function htmlPlanosLista() {
-  const linha = (p) => { const ini = parse(p.inicio); const ent = p.tipo === "entrada"; return `<div class="pli ${p.ativo ? "" : "off"}">
+  const linha = (p) => { const ini = parse(p.inicio), ent = p.tipo === "entrada", c = p.cofre_id && state.cofres.find((x) => x.id === p.cofre_id);
+    return `<div class="pli ${p.ativo ? "" : "off"}">
       <input type="checkbox" data-prev="${p.id}" ${p.ativo ? "checked" : ""} aria-label="Contar ${esc(p.nome)}">
       <div class="main" data-editprev="${p.id}"><div class="t">${esc(limpo(p.nome))}</div>
-        <div class="d">${p.meses === 1 ? "uma vez" : p.meses ? p.meses + "x" : "todo mês"} · desde ${mesCurto(ini.y, ini.m)}</div></div>
-      <div class="v ${ent ? "pos" : "neg"}">${ent ? "+" : "−"} ${n2(p.valor)}</div></div>`; };
+        <div class="d">${p.meses === 1 ? "uma vez" : p.meses ? p.meses + "x" : "todo mês"} · desde ${mesCurto(ini.y, ini.m)}${c ? ` · ${ent ? "tira do" : "vai pro"} cofre ${esc(c.nome)}` : ""}</div></div>
+      <div class="v ${c ? "cof" : ent ? "pos" : "neg"}">${c ? (ent ? "↩" : "🔒") : ent ? "+" : "−"} ${n2(p.valor)}</div></div>`; };
   const ord = [...state.previsao].sort((a, b) => a.inicio.localeCompare(b.inicio));
-  const ent = ord.filter((p) => p.tipo === "entrada"), sai = ord.filter((p) => p.tipo !== "entrada");
+  const grupos = [["Entradas", ord.filter((p) => !p.cofre_id && p.tipo === "entrada")], ["Saídas", ord.filter((p) => !p.cofre_id && p.tipo !== "entrada")], ["Cofre", ord.filter((p) => p.cofre_id)]];
   return `<div class="card"><div class="monthbar"><h2>Meus planos</h2><button class="link" data-acao="novaPrev">+ novo</button></div>
     <p class="muted small">Desmarque para tirar da conta. Toque para editar.</p>
-    ${ent.length ? `<div class="grupo">Entradas</div>${ent.map(linha).join("")}` : ""}
-    ${sai.length ? `<div class="grupo">Saídas</div>${sai.map(linha).join("")}` : ""}
+    ${grupos.map(([t, l]) => (l.length ? `<div class="grupo">${t}</div>${l.map(linha).join("")}` : "")).join("")}
     ${ord.length ? "" : '<p class="muted">Nenhum plano ainda.</p>'}
     <label class="chk"><input type="checkbox" id="pFixas" ${pref.fixas ? "checked" : ""}> Contar também as contas fixas</label></div>`;
 }
@@ -153,30 +210,31 @@ function htmlPlanosLista() {
 function htmlPrevisao() {
   const ms = linhasPrevisao();
   const i = Math.min(Math.max(state.plMes || 0, 0), ms.length - 1), x = ms[i];
-  const falta = ms.find((m) => m.saldo < 0);
-  const maior = Math.max(...ms.map((m) => Math.abs(m.saldo)), 1);
+  const falta = ms.find((m) => m.saldo < 0), temCofre = ms.some((m) => Math.abs(m.cofre) > 0.005);
   return `${falta ? `<div class="alert"><b>Atenção:</b> pelo plano, o saldo fica negativo em ${nomeMes(falta)}.</div>` : ""}
     <div class="mesnav"><button data-mes="${i - 1}" ${i === 0 ? "disabled" : ""} aria-label="Mês anterior">‹</button>
       <div class="meses">${ms.map((m, k) => `<button type="button" data-mes="${k}" class="${k === i ? "on" : ""} ${m.saldo < 0 ? "falta" : ""}">${mesCurto(m.y, m.m)}</button>`).join("")}</div>
       <button data-mes="${i + 1}" ${i === ms.length - 1 ? "disabled" : ""} aria-label="Próximo mês">›</button></div>
     <div class="card planilha">
-      <div class="mtit">${nomeMes(x)}</div>
+      <div class="monthbar"><div class="mtit">${nomeMes(x)}</div>
+        <div class="seg dois"><button data-acao="vcal" class="${state.plVista !== "lista" ? "on" : ""}">Calendário</button><button data-acao="vlista" class="${state.plVista === "lista" ? "on" : ""}">Lista</button></div></div>
       <div class="kpis">
         <div><span>Começa com</span><b class="${corSaldo(x.comecou)}">${brl(x.comecou)}</b></div>
+        <div class="fim"><span>Termina com</span><b class="${corSaldo(x.saldo)}">${brl(x.saldo)}</b></div>
         <div><span>Entra</span><b class="pos">${brl(x.ent)}</b></div>
         <div><span>Sai</span><b class="neg">${brl(x.sai)}</b></div>
-        <div class="fim"><span>Termina com</span><b class="${corSaldo(x.saldo)}">${brl(x.saldo)}</b></div>
+        ${temCofre ? `<div class="cofk"><span>No cofre no fim do mês${x.guardado ? ` · guardou ${brl(x.guardado)}` : ""}</span><b class="cof">${brl(x.cofre)}</b></div>` : ""}
       </div>
-      <div class="monthbar sub"><span class="muted small">Dia a dia</span><button class="link small" data-acao="dias">${state.plTodos ? "só dias com movimento" : "mostrar todos os dias"}</button></div>
-      ${htmlTabelaMes(x)}
+      <p class="muted small" style="margin:12px 2px 6px">Toque num dia para ver o detalhe.</p>
+      ${state.plVista === "lista" ? htmlTabelaMes(x) : htmlCalendario(x)}
     </div>
     <div class="card planilha"><h2>Visão do ano</h2>
-      <div class="tabwrap"><table class="pl ano"><thead><tr><th>Mês</th><th class="r">Sobra no mês</th><th class="r">Saldo no fim</th></tr></thead><tbody>
+      <div class="tabwrap"><table class="pl ano"><thead><tr><th>Mês</th><th class="r">Sobra</th><th class="r">Saldo livre</th>${temCofre ? '<th class="r">Cofre</th>' : ""}</tr></thead><tbody>
       ${ms.map((m, k) => `<tr class="click ${k === i ? "sel" : ""}" data-mes="${k}"><td><b>${mesCurto(m.y, m.m)}</b></td>
         <td class="r ${m.sobra < 0 ? "neg" : "pos"}">${m.sobra < 0 ? "−" : "+"} ${n2(Math.abs(m.sobra))}</td>
-        <td class="r"><div class="sbar"><i class="${m.saldo < 0 ? "n" : ""}" style="width:${Math.max((Math.abs(m.saldo) / maior) * 100, 3).toFixed(0)}%"></i><b class="${corSaldo(m.saldo)}">${n2(m.saldo)}</b></div></td></tr>`).join("")}
+        <td class="r sd ${corSaldo(m.saldo)}">${n2(m.saldo)}</td>${temCofre ? `<td class="r cof">${n2(m.cofre)}</td>` : ""}</tr>`).join("")}
       </tbody></table></div>
-      <p class="muted small" style="margin:8px 4px 0">Toque num mês para abrir o dia a dia.</p></div>
+      <p class="muted small" style="margin:8px 4px 0">Toque num mês para abrir.${temCofre ? " Cofre com rendimento estimado, antes do IR." : ""}</p></div>
     ${htmlPlanosLista()}`;
 }
 
@@ -214,9 +272,10 @@ function formPrev(p) {
       <label>Tipo <select id="sTipo"><option value="entrada" ${p.tipo === "entrada" ? "selected" : ""}>Entrada</option><option value="saida" ${p.tipo !== "entrada" ? "selected" : ""}>Saída</option></select></label>
       <label>Valor por mês (R$) <input id="sValor" inputmode="decimal" value="${numTxt(p.valor)}"></label>
       <label>Primeira data <input id="sIni" type="date" value="${p.inicio || todayISO()}"></label>
-      <label>Por quantos meses (vazio = sempre, 1 = uma vez) <input id="sMeses" type="number" min="1" value="${p.meses || ""}"></label>`,
+      <label>Por quantos meses (vazio = sempre, 1 = uma vez) <input id="sMeses" type="number" min="1" value="${p.meses || ""}"></label>
+      <label>Cofre (opcional: saída = guardar nele, entrada = tirar dele) <select id="sCofre"><option value="">Nenhum</option>${state.cofres.filter((c) => c.ativo).map((c) => `<option value="${c.id}" ${p.cofre_id === c.id ? "selected" : ""}>${esc(c.nome)}</option>`).join("")}</select></label>`,
     montar: () => {
-      const rec = { nome: $("#sNome").value.trim(), tipo: $("#sTipo").value, valor: lerNum($("#sValor").value), inicio: $("#sIni").value, meses: $("#sMeses").value ? +$("#sMeses").value : null };
+      const rec = { nome: $("#sNome").value.trim(), tipo: $("#sTipo").value, valor: lerNum($("#sValor").value), inicio: $("#sIni").value, meses: $("#sMeses").value ? +$("#sMeses").value : null, cofre_id: $("#sCofre").value || null };
       if (!rec.nome || !(rec.valor >= 0) || !rec.inicio || (rec.meses !== null && !(rec.meses >= 1))) { toast("Confira nome, valor, data e meses"); return null; }
       return rec;
     },
@@ -271,11 +330,11 @@ function htmlMetas() {
 /* ---------- cofres ---------- */
 function htmlCofres() {
   const ativos = state.cofres.filter((c) => c.ativo);
-  return `<div class="stat"><div class="l">Total guardado</div><div class="v pos">${brl(ativos.reduce((t, c) => t + saldoCofre(c), 0))}</div></div>
+  return `<div class="stat"><div class="l">Total guardado (com rendimento, antes do IR)</div><div class="v pos">${brl(ativos.reduce((t, c) => t + saldoCofre(c), 0))}</div></div>
     <div class="card"><div class="monthbar"><h2>🔒 Cofres</h2><button class="link" data-acao="novoCofre">+ novo</button></div>
-    <p class="muted small">Guardar tira do saldo disponível; retirar devolve. Não conta como gasto nem como renda.</p>
-    ${ativos.map((c) => { const s = saldoCofre(c), futuro = saldoCofre(c, "9999-12-31") - s, m = state.metas.find((m) => m.id === c.meta_id); return `<div style="margin-top:14px">
-      <div class="row" style="border:0;padding:0;cursor:pointer" data-cofre="${c.id}"><div class="main"><div>${esc(c.nome)}</div><div class="d">${m ? "meta: " + esc(m.nome) : "sem meta"}${futuro ? " · programado " + brl(futuro) : ""}</div></div><div class="val">${brl(s)}</div></div>
+    <p class="muted small">Guardar tira do saldo disponível; retirar devolve. Não conta como gasto nem como renda. CDI usado: <b>${n2(cdiAnual())}% ao ano</b> <button class="link small" data-acao="cdi">mudar</button></p>
+    ${ativos.map((c) => { const s = saldoCofre(c), futuro = movFuturos(c), m = state.metas.find((m) => m.id === c.meta_id); return `<div style="margin-top:14px">
+      <div class="row" style="border:0;padding:0;cursor:pointer" data-cofre="${c.id}"><div class="main"><div>${esc(c.nome)}</div><div class="d">${Number(c.rende_cdi) ? `rende ${n2(c.rende_cdi)}% do CDI · ` : ""}${m ? "meta: " + esc(m.nome) : "sem meta"}${futuro ? " · programado " + brl(futuro) : ""}</div></div><div class="val">${brl(s)}</div></div>
       <div class="actions" style="margin-top:6px"><button data-guardar="${c.id}">Guardar</button><button data-retirar="${c.id}">Retirar</button></div></div>`; }).join("") || '<p class="muted">Crie um cofre, por exemplo "Reserva de emergência".</p>'}
   </div>`;
 }
@@ -283,7 +342,7 @@ function formCofre(c) {
   formulario({
     titulo: c.id ? "Editar cofre" : "Novo cofre", tabela: "cofres", lista: "cofres", item: c,
     excluir: { rotulo: "Arquivar", fazer: async () => {
-      if (Math.abs(saldoCofre(c, "9999-12-31")) >= 0.005) { toast("Retire o dinheiro antes de arquivar"); return false; }
+      if (Math.abs(saldoCofre(c)) >= 0.005 || Math.abs(movFuturos(c)) >= 0.005) { toast("Retire o dinheiro antes de arquivar"); return false; }
       if (!confirm("Arquivar este cofre? O histórico continua.")) return false;
       const { data, error } = await sb.from("cofres").update({ ativo: false }).eq("id", c.id).select().single();
       if (error) { toast("Erro: " + error.message); return false; }
@@ -291,9 +350,10 @@ function formCofre(c) {
     } },
     campos: `<label>Nome <input id="oNome" value="${esc(c.nome || "")}" placeholder="ex.: Reserva de emergência"></label>
       <label>Meta ligada <select id="oMeta"><option value="">Nenhuma</option>${state.metas.filter((m) => m.ativa).map((m) => `<option value="${m.id}" ${c.meta_id === m.id ? "selected" : ""}>${esc(m.nome)}</option>`).join("")}</select></label>
-      <label>Já tinha guardado fora do saldo do app (R$) <input id="oIni" inputmode="decimal" value="${numTxt(c.saldo_inicial || 0)}"></label>`,
+      <label>Já tinha guardado fora do saldo do app (R$) <input id="oIni" inputmode="decimal" value="${numTxt(c.saldo_inicial || 0)}"></label>
+      <label>Rende quanto do CDI (%)? Ex.: 115 <input id="oCdi" inputmode="decimal" value="${numTxt(c.rende_cdi || 0)}"></label>`,
     montar: () => {
-      const rec = { nome: $("#oNome").value.trim(), meta_id: $("#oMeta").value || null, saldo_inicial: lerNum($("#oIni").value || "0") };
+      const rec = { nome: $("#oNome").value.trim(), meta_id: $("#oMeta").value || null, saldo_inicial: lerNum($("#oIni").value || "0"), rende_cdi: lerNum($("#oCdi").value || "0") || 0 };
       if (!rec.nome || !(rec.saldo_inicial >= 0)) { toast("Confira nome e valor"); return null; }
       return rec;
     },
@@ -308,13 +368,26 @@ function movimentar(c, guardar) {
   $("#vSalvar").onclick = async () => {
     const valor = lerNum($("#vValor").value), data = $("#vData").value;
     if (!(valor > 0) || !data) return toast("Informe valor e data");
-    if (!guardar && valor > Math.min(saldoCofre(c, data), saldoCofre(c, "9999-12-31")) + 0.005) return toast("O cofre não tem esse valor");
+    if (!guardar && valor > saldoCofre(c, data) + 0.005) return toast("O cofre não tem esse valor");
     $("#vSalvar").disabled = true;
     const rec = { tipo: guardar ? "saida" : "entrada", valor, data, descricao: (guardar ? "Cofre: " : "Resgate do cofre: ") + c.nome, categoria: "Cofre", cofre_id: c.id, origem: "app" };
     const { data: novo, error } = await sb.from("lancamentos").insert(rec).select().single();
     if (error) { $("#vSalvar").disabled = false; return toast("Erro: " + error.message); }
     state.lanc = state.lanc.concat(novo).sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
     await sincronizarMetas(); closeModal(); toast(guardar ? "Guardado ✓" : "Retirado ✓"); render();
+  };
+}
+
+function formCdi() {
+  openModal(`<h2>CDI usado nas contas</h2><p class="muted small">Taxa ao ano. Em dez/2026 estava em 13,65%.</p>
+    <label>CDI ao ano (%) <input id="cdiV" inputmode="decimal" value="${numTxt(cdiAnual())}"></label>
+    <div class="actions"><button id="cdiS" class="primary">Salvar</button><button id="cdiF">Cancelar</button></div>`);
+  $("#cdiF").onclick = closeModal;
+  $("#cdiS").onclick = async () => {
+    const v = lerNum($("#cdiV").value); if (!(v >= 0)) return toast("Valor inválido");
+    const { error } = await sb.from("config").upsert({ user_id: state.user.id, cdi_anual: v });
+    if (error) return toast("Erro: " + error.message);
+    state.cfg.cdi_anual = v; closeModal(); toast("Salvo ✓"); render();
   };
 }
 
@@ -331,7 +404,8 @@ function renderTela() {
   const achar = (lista, id) => state[lista].find((x) => x.id === id);
   em("sec", (k) => { state.plSec = k; renderTela(); });
   em("mes", (i) => { state.plMes = +i; renderTela(); if (+i >= 0) { const c = $(".card.planilha", box); if (c && c.getBoundingClientRect().top < 0) c.scrollIntoView({ block: "start" }); } });
-  em("acao", (a) => ({ dias: () => { state.plTodos = !state.plTodos; renderTela(); }, novaPrev: () => formPrev({}), novoSonho: () => formSonho({}), novaMeta: () => formMeta({}), novoCofre: () => formCofre({}) })[a]());
+  em("acao", (a) => ({ cdi: formCdi, vcal: () => { state.plVista = "cal"; renderTela(); }, vlista: () => { state.plVista = "lista"; renderTela(); }, novaPrev: () => formPrev({}), novoSonho: () => formSonho({}), novaMeta: () => formMeta({}), novoCofre: () => formCofre({}) })[a]());
+  em("dia", (n) => abrirDia(linhasPrevisao()[Math.min(Math.max(state.plMes || 0, 0), 11)], +n));
   em("editprev", (id) => formPrev(achar("previsao", id)));
   em("sonho", (id) => formSonho(achar("sonhos", id)));
   em("virar", (id) => virarMeta(achar("sonhos", id)));
