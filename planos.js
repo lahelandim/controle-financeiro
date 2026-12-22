@@ -1,11 +1,11 @@
 /* Aba Planos: previsão, sonhos, metas e cofres. */
 window.criarPlanos = (ctx) => {
 "use strict";
-const { sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render } = ctx;
+const { sb, state, $, $$, esc, brl, lerValor, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render } = ctx;
 
 Object.assign(state, { sonhos: [], cofres: [], previsao: [], planosOk: null, plSec: "previsao", plMes: 0, plVista: "cal" });
 
-const lerNum = (s) => parseFloat(String(s).replace(/\./g, "").replace(",", "."));
+const lerNum = lerValor;
 const numTxt = (v) => (v == null ? "" : String(v).replace(".", ","));
 const norm = (s) => String(s || "").trim().toLowerCase();
 const soma = (a) => a.reduce((t, x) => t + Number(x.valor), 0);

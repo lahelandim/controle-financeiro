@@ -17,6 +17,26 @@ const todayISO = () => { const t = new Date(); return iso(t.getFullYear(), t.get
 const dim = (y, m) => new Date(y, m, 0).getDate();
 const addDays = (s, n) => { const { y, m, d } = parse(s); const t = new Date(y, m - 1, d + n); return iso(t.getFullYear(), t.getMonth() + 1, t.getDate()); };
 const brl = (v) => (Number(v) || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+/* Lê um valor digitado: aceita "12,50", "12.50", "1.234,56", "1.234" (mil), "1,234.56" e "R$ 12,50".
+   Com vírgula e ponto juntos, o último é o decimal. Só vírgula: é decimal. Só ponto: é de milhar
+   quando separa grupos de 3 dígitos (1.234 ou 1.234.567); senão é decimal (12.5, 12.50, 0.99). */
+const lerValor = (s) => {
+  let t = String(s ?? "").replace(/R\$|\s/gi, "");
+  if (!t) return NaN;
+  const neg = t.startsWith("-"); if (neg) t = t.slice(1);
+  if (!/^[\d.,]+$/.test(t)) return NaN;
+  const iP = t.lastIndexOf("."), iV = t.lastIndexOf(",");
+  let dec = null;
+  if (iP >= 0 && iV >= 0) dec = iP > iV ? "." : ",";
+  else if (iV >= 0) dec = ",";
+  else if (iP >= 0 && !/^[1-9]\d{0,2}(\.\d{3})+$/.test(t)) dec = ".";
+  const mil = dec === "." ? "," : ".";
+  let limpo = t.split(dec === null ? /[.,]/ : mil).join("");
+  if (dec) { const p = limpo.split(dec); if (p.length > 2) return NaN; limpo = p.join("."); }
+  if (!/^\d*\.?\d+$|^\d+\.$/.test(limpo)) return NaN;
+  const v = parseFloat(limpo);
+  return neg ? -v : v;
+};
 const fmtDM = (s) => { const p = parse(s); return `${pad(p.d)}/${pad(p.m)}`; };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
@@ -282,7 +302,7 @@ function formLanc(l, inline) {
     state.lanc = state.lanc.filter((x) => x.id !== l.id); closeModal(); toast("Excluído"); render();
   };
   $("#fSalvar", alvo).onclick = async () => {
-    const valor = parseFloat(String($("#fValor", alvo).value).replace(/\./g, "").replace(",", "."));
+    const valor = lerValor($("#fValor", alvo).value);
     if (!(valor >= 0) || Number.isNaN(valor)) return toast("Informe um valor válido");
     const rec = { tipo, valor, data: $("#fData", alvo).value, descricao: $("#fDesc", alvo).value.trim() || null, categoria: $("#fCat", alvo).value.trim() || null };
     if (!rec.data) return toast("Informe a data");
@@ -339,7 +359,7 @@ function formFixa(f) {
     state.fixas = state.fixas.filter((x) => x.id !== f.id); closeModal(); render();
   };
   $("#cSalvar").onclick = async () => {
-    const rec = { nome: $("#cNome").value.trim(), valor: parseFloat(String($("#cValor").value).replace(/\./g, "").replace(",", ".")), dia: +$("#cDia").value, ativa: $("#cAtiva").checked };
+    const rec = { nome: $("#cNome").value.trim(), valor: lerValor($("#cValor").value), dia: +$("#cDia").value, ativa: $("#cAtiva").checked };
     if (!rec.nome || !(rec.valor >= 0) || !(rec.dia >= 1 && rec.dia <= 31)) return toast("Confira nome, valor e dia");
     const q = novo ? sb.from("contas_fixas").insert(rec).select().single() : sb.from("contas_fixas").update(rec).eq("id", f.id).select().single();
     const { data, error } = await q;
@@ -373,7 +393,7 @@ function formCartao() {
     <div class="actions"><button id="kSalvar" class="primary">Salvar</button><button id="kFechar">Cancelar</button></div>`);
   $("#kFechar").onclick = closeModal;
   $("#kSalvar").onclick = async () => {
-    const rec = { cartao: $("#kNome").value.trim(), mes: +$("#kMes").value, ano: +$("#kAno").value, valor: parseFloat(String($("#kValor").value).replace(/\./g, "").replace(",", ".")) };
+    const rec = { cartao: $("#kNome").value.trim(), mes: +$("#kMes").value, ano: +$("#kAno").value, valor: lerValor($("#kValor").value) };
     if (!rec.cartao || !(rec.valor >= 0)) return toast("Confira cartão e valor");
     const { data, error } = await sb.from("cartoes").upsert(rec, { onConflict: "user_id,ano,mes,cartao" }).select().single();
     if (error) return toast("Erro: " + error.message);
@@ -400,7 +420,7 @@ function renderConfig() {
       <p class="muted small">Importar da planilha e exportar uma cópia atualizada é feito no computador pelos scripts da pasta <b>tools</b>. O arquivo original nunca é sobrescrito.</p>
     </div>`;
   $("#salvarCfg").onclick = async () => {
-    const num = (id) => parseFloat(String($(id).value).replace(/\./g, "").replace(",", "."));
+    const num = (id) => lerValor($(id).value);
     const rec = { limite_vermelho: num("#cV"), limite_amarelo: num("#cA"), saldo_inicial: num("#cS"), updated_at: new Date().toISOString() };
     if (Object.values(rec).some((v) => typeof v === "number" && Number.isNaN(v))) return toast("Confira os números");
     const { error } = await sb.from("config").upsert({ ...rec, user_id: state.user.id });
@@ -472,7 +492,7 @@ function formMeta(m, aoSalvar) {
     <label><span><input type="checkbox" id="mAtiva" ${m.ativa !== false ? "checked" : ""} style="width:auto"> Ativa</span></label>
     <div class="actions"><button id="mSalvar" class="primary">Salvar</button>${novo ? "" : '<button id="mExcluir" class="danger">Excluir</button>'}<button id="mFechar">Cancelar</button></div>`);
   $("#mFechar").onclick = closeModal;
-  const num = (id) => parseFloat(String($(id).value).replace(/\./g, "").replace(",", "."));
+  const num = (id) => lerValor($(id).value);
   if (!novo) $("#mExcluir").onclick = async () => {
     if (!confirm("Excluir esta meta?")) return;
     const { error } = await sb.from("metas").delete().eq("id", m.id);
@@ -552,7 +572,7 @@ function configJulius() {
 }
 
 /* ---------- planos ---------- */
-const planos = window.criarPlanos({ sb, state, $, $$, esc, brl, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render });
+const planos = window.criarPlanos({ sb, state, $, $$, esc, brl, lerValor, iso, parse, pad, todayISO, dim, MESES, net, openModal, closeModal, toast, saldoAte, faixa, addDays, catOf, formMeta, render });
 
 /* ---------- navegacao ---------- */
 const TITULOS = { hoje: "Hoje", mes: "Mês", lancar: "Novo lançamento", contas: "Contas e cartões", config: "Mais", julius: "Julius", planos: "Planos" };
@@ -581,16 +601,6 @@ $("#loginForm").onsubmit = async (e) => {
   const { data, error } = await sb.auth.signInWithPassword({ email: $("#email").value.trim(), password: $("#senha").value });
   if (error) { msg.textContent = error.message === "Invalid login credentials" ? "E-mail ou senha incorretos." : error.message; return; }
   msg.textContent = ""; mostrarApp(data.user);
-};
-$("#btnCriar").onclick = async () => {
-  const msg = $("#loginMsg");
-  const email = $("#email").value.trim(), password = $("#senha").value;
-  if (!email || password.length < 8) { msg.textContent = "Informe e-mail e uma senha de pelo menos 8 caracteres."; return; }
-  msg.textContent = "Criando conta...";
-  const { data, error } = await sb.auth.signUp({ email, password });
-  if (error) { msg.textContent = error.message; return; }
-  if (data.session) mostrarApp(data.user);
-  else msg.textContent = "Conta criada. Confirme pelo link enviado ao seu e-mail e depois entre.";
 };
 
 /* ---------- tempo real (PC <-> celular) ---------- */
