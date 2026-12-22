@@ -1,6 +1,6 @@
 // Service worker: guarda a "casca" do app para abrir rapido/offline.
 // Os dados vem sempre da rede (Supabase).
-const CACHE = "cf-v6";
+const CACHE = "cf-v7";
 const SHELL = ["./", "index.html", "app.js", "planos.js", "style.css", "config.js", "icon.svg", "manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {
